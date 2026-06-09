@@ -24,16 +24,16 @@ The result is a live, draggable, zoomable knowledge graph that lets you understa
 
 ```mermaid
 flowchart TD
-    Browser["Browser\n(Next.js Client)"]
-    Landing["Landing Page\n/"]
-    GraphView["Graph View\n/[owner]/[repo]"]
-    API_Graph["/api/graph/[owner]/[repo]"]
-    Pipeline["Pipeline\ngetParsedData()"]
-    GH["GitHub REST API\nv3"]
-    Cache["Server Cache\nnode-cache / in-memory"]
-    LStore["Client Cache\nlocalStorage · 30 min TTL"]
-    Sim["D3 Force Simulation\nPhysics engine"]
-    Canvas["Canvas Renderer\n60fps rAF loop"]
+    Browser["Browser - Next.js Client"]
+    Landing["Landing Page /"]
+    GraphView["Graph View /owner/repo"]
+    API_Graph["/api/graph/owner/repo"]
+    Pipeline["Pipeline - getParsedData()"]
+    GH["GitHub REST API v3"]
+    Cache["Server Cache - node-cache"]
+    LStore["Client Cache - localStorage 30min"]
+    Sim["D3 Force Simulation"]
+    Canvas["Canvas Renderer - 60fps rAF"]
 
     Browser -->|URL input| Landing
     Landing -->|navigate| GraphView
@@ -45,7 +45,7 @@ flowchart TD
     Pipeline -->|parsed key| Cache
     Cache -->|miss| GH
     GH -->|file tree + blobs| Pipeline
-    Pipeline -->|ParsedFile[]| API_Graph
+    Pipeline -->|ParsedFile array| API_Graph
     API_Graph -->|GraphData JSON| GraphView
     GraphView --> Sim
     Sim -->|tick positions| Canvas
