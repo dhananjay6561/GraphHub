@@ -45,7 +45,7 @@ export async function GET(_req: NextRequest, { params }: Params) {
   } catch (err) {
     if (err instanceof GithubError) {
       const body: ApiError = { error: err.code, ...(err.retryAfter ? { retryAfter: err.retryAfter } : {}) };
-      const status = err.code === "not_found" ? 404 : err.code === "rate_limited" ? 429 : 502;
+      const status = err.code === "not_found" ? 404 : err.code === "rate_limited" ? 429 : err.code === "forbidden" ? 403 : 502;
       return NextResponse.json(body, { status });
     }
     console.error("[graphhub] /api/graph error", err);

@@ -1,5 +1,5 @@
 import "server-only";
-import type { RepoMeta, RawFile } from "@/types";
+import type { RepoMeta, RawFile, GithubErrorCode } from "@/types";
 import { detectLanguage } from "./utils";
 
 // ─── Error ────────────────────────────────────────────────────────────────────
@@ -7,7 +7,7 @@ import { detectLanguage } from "./utils";
 export class GithubError extends Error {
   constructor(
     message: string,
-    public code: "not_found" | "rate_limited" | "unreachable" | "unknown",
+    public code: GithubErrorCode,
     public retryAfter?: number
   ) {
     super(message);
@@ -26,12 +26,30 @@ function getTokens(): string[] {
   ].filter((t): t is string => typeof t === "string" && t.length > 0);
 }
 
-async function ghFetch(url: string): Promise<Response> {
-  const tokens = getTokens();
+// GitHub also answers 403 when an org's token policy blocks a token, so a 403
+// only counts as a rate limit when the quota headers say so.
+function isRateLimited(res: Response): boolean {
+  return (
+    res.status === 429 ||
+    res.headers.get("x-ratelimit-remaining") === "0" ||
+    res.headers.has("retry-after")
+  );
+}
 
-  // Try each token in order, moving to the next on rate limit
-  for (let i = 0; i < Math.max(tokens.length, 1); i++) {
-    const token = tokens[i];
+function retryAfterSeconds(res: Response): number {
+  const retry = res.headers.get("retry-after");
+  if (retry) return Number(retry) || 60;
+  const reset = res.headers.get("x-ratelimit-reset");
+  return reset ? Math.max(0, Number(reset) - Math.floor(Date.now() / 1000)) : 60;
+}
+
+async function ghFetch(url: string): Promise<Response> {
+  // Each token in order, then unauthenticated as a last resort: public repos
+  // stay readable when an org forbids our tokens.
+  const attempts: (string | undefined)[] = [...getTokens(), undefined];
+  let lastError: GithubError | null = null;
+
+  for (const token of attempts) {
     const headers: HeadersInit = token
       ? { Authorization: `Bearer ${token}`, "User-Agent": "graphhub" }
       : { "User-Agent": "graphhub" };
@@ -45,14 +63,11 @@ async function ghFetch(url: string): Promise<Response> {
 
     if (res.status === 404) throw new GithubError("Not found", "not_found");
 
-    if (res.status === 403 || res.status === 429) {
-      // Try the next token if available
-      if (i < tokens.length - 1) continue;
-      const reset = res.headers.get("x-ratelimit-reset");
-      const retryAfter = reset
-        ? Math.max(0, Number(reset) - Math.floor(Date.now() / 1000))
-        : 60;
-      throw new GithubError("Rate limited", "rate_limited", retryAfter);
+    if (res.status === 401 || res.status === 403 || res.status === 429) {
+      lastError = isRateLimited(res)
+        ? new GithubError("Rate limited", "rate_limited", retryAfterSeconds(res))
+        : new GithubError(`GitHub denied access (${res.status})`, "forbidden");
+      continue;
     }
 
     if (!res.ok) throw new GithubError(`GitHub error ${res.status}`, "unknown");
@@ -60,7 +75,7 @@ async function ghFetch(url: string): Promise<Response> {
     return res;
   }
 
-  throw new GithubError("No tokens available", "unknown");
+  throw lastError ?? new GithubError("No tokens available", "unknown");
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -121,14 +136,16 @@ const GRAPHQL_URL = "https://api.github.com/graphql";
 const GRAPHQL_BATCH = 80; // aliases per query, well within GitHub's complexity limit
 
 async function ghGraphQL(query: string): Promise<unknown> {
+  // GraphQL has no unauthenticated access, so callers fall back to raw
+  // content when every token is rate limited or forbidden.
   const tokens = getTokens();
+  let lastError: GithubError = new GithubError("No tokens available", "forbidden");
 
-  for (let i = 0; i < Math.max(tokens.length, 1); i++) {
-    const token = tokens[i];
+  for (const token of tokens) {
     const headers: HeadersInit = {
       "Content-Type": "application/json",
       "User-Agent": "graphhub",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      Authorization: `Bearer ${token}`,
     };
 
     let res: Response;
@@ -143,13 +160,11 @@ async function ghGraphQL(query: string): Promise<unknown> {
       throw new GithubError("GitHub unreachable", "unreachable");
     }
 
-    if (res.status === 403 || res.status === 429) {
-      if (i < tokens.length - 1) continue;
-      const reset = res.headers.get("x-ratelimit-reset");
-      const retryAfter = reset
-        ? Math.max(0, Number(reset) - Math.floor(Date.now() / 1000))
-        : 60;
-      throw new GithubError("Rate limited", "rate_limited", retryAfter);
+    if (res.status === 401 || res.status === 403 || res.status === 429) {
+      lastError = isRateLimited(res)
+        ? new GithubError("Rate limited", "rate_limited", retryAfterSeconds(res))
+        : new GithubError(`GitHub denied access (${res.status})`, "forbidden");
+      continue;
     }
 
     if (!res.ok) throw new GithubError(`GitHub GraphQL error ${res.status}`, "unknown");
@@ -159,8 +174,12 @@ async function ghGraphQL(query: string): Promise<unknown> {
     if (json.errors?.length) {
       const first = json.errors[0];
       if (first.type === "RATE_LIMITED") {
-        if (i < tokens.length - 1) continue;
-        throw new GithubError("Rate limited", "rate_limited");
+        lastError = new GithubError("Rate limited", "rate_limited");
+        continue;
+      }
+      if (first.type === "FORBIDDEN") {
+        lastError = new GithubError(first.message, "forbidden");
+        continue;
       }
       throw new GithubError(first.message, "unknown");
     }
@@ -168,7 +187,43 @@ async function ghGraphQL(query: string): Promise<unknown> {
     return json.data;
   }
 
-  throw new GithubError("No tokens available", "unknown");
+  throw lastError;
+}
+
+const RAW_CONCURRENCY = 20;
+
+// raw.githubusercontent.com is not counted against the API quota and needs no
+// token, so it covers public repos when GraphQL is unavailable.
+async function getFileContentsRaw(
+  owner: string,
+  repo: string,
+  paths: string[],
+  sha: string
+): Promise<{ files: RawFile[]; failed: string[] }> {
+  const files: RawFile[] = [];
+  const failed: string[] = [];
+  let next = 0;
+
+  async function worker() {
+    while (next < paths.length) {
+      const p = paths[next++];
+      const encoded = p.split("/").map(encodeURIComponent).join("/");
+      try {
+        const res = await fetch(
+          `https://raw.githubusercontent.com/${owner}/${repo}/${sha}/${encoded}`,
+          { headers: { "User-Agent": "graphhub" }, next: { revalidate: 0 } }
+        );
+        const text = res.ok ? await res.text() : null;
+        if (text == null || text.includes("\u0000")) failed.push(p);
+        else files.push({ path: p, content: text, language: detectLanguage(p) ?? "unknown" });
+      } catch {
+        failed.push(p);
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(RAW_CONCURRENCY, paths.length) }, worker));
+  return { files, failed };
 }
 
 export async function getFileContentsBatch(
@@ -198,9 +253,12 @@ export async function getFileContentsBatch(
       const result = await ghGraphQL(query) as { repository: Record<string, unknown> };
       data = result.repository as typeof data;
     } catch (err) {
-      if (err instanceof GithubError && err.code === "rate_limited") {
-        failed.push(...batch);
-        return { files, failed, rateLimited: true };
+      if (err instanceof GithubError && (err.code === "rate_limited" || err.code === "forbidden")) {
+        const rest = paths.slice(i);
+        const raw = await getFileContentsRaw(owner, repo, rest, sha);
+        files.push(...raw.files);
+        failed.push(...raw.failed);
+        return { files, failed, rateLimited: err.code === "rate_limited" && raw.files.length === 0 };
       }
       // Non-rate-limit error — mark batch as failed and continue
       failed.push(...batch);

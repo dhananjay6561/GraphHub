@@ -83,6 +83,7 @@ export interface GraphData {
 export type GithubErrorCode =
   | "not_found"
   | "rate_limited"
+  | "forbidden"
   | "unreachable"
   | "unknown";
 

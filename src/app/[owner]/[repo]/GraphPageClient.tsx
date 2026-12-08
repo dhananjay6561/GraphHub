@@ -16,6 +16,7 @@ const ERROR_MESSAGES: Partial<Record<string, string>> = {
   rate_limited: "GitHub API rate limit hit. Try again in a few minutes.",
   not_found: "Repository not found. Check the URL and try again.",
   unreachable: "Could not reach GitHub. Check your connection.",
+  forbidden: "GitHub denied access to this repository.",
 };
 
 export function GraphPageClient({
