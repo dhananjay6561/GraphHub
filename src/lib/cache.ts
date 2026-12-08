@@ -29,6 +29,12 @@ class NodeCacheStore implements CacheStore {
   }
 
   set<T>(key: string, value: T, ttlSeconds: number): void {
+    // node-cache throws ECACHEFULL at maxKeys instead of evicting, so drop the
+    // oldest entries first.
+    if (!this.store.has(key)) {
+      const keys = this.store.keys();
+      for (let i = 0; keys.length - i >= MAX_KEYS; i++) this.store.del(keys[i]);
+    }
     this.store.set(key, value, ttlSeconds);
   }
 
